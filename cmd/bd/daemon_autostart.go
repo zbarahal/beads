@@ -214,7 +214,20 @@ func isDaemonHealthy(socketPath string) bool {
 	return false
 }
 
+// maxStartLockRetries is the maximum number of times to retry acquiring the start lock.
+// This prevents infinite recursion when racing with other processes.
+const maxStartLockRetries = 3
+
 func acquireStartLock(lockPath, socketPath string) bool {
+	return acquireStartLockWithRetries(lockPath, socketPath, maxStartLockRetries)
+}
+
+func acquireStartLockWithRetries(lockPath, socketPath string, retriesLeft int) bool {
+	if retriesLeft <= 0 {
+		debugLog("exhausted retries acquiring start lock")
+		return false
+	}
+
 	if err := ensureLockDirectory(lockPath); err != nil {
 		debugLog("failed to ensure lock directory: %v", err)
 		return false
@@ -229,8 +242,8 @@ func acquireStartLock(lockPath, socketPath string) bool {
 			// Stale lock from crashed process - clean up immediately (avoids 5s wait)
 			debugLog("startlock is stale (PID %d dead or unreadable), cleaning up", lockPID)
 			_ = os.Remove(lockPath)
-			// Retry lock acquisition after cleanup
-			return acquireStartLock(lockPath, socketPath)
+			// Retry lock acquisition after cleanup (with decremented retries)
+			return acquireStartLockWithRetries(lockPath, socketPath, retriesLeft-1)
 		}
 
 		// PID is alive - but is daemon actually running/starting?
@@ -240,7 +253,7 @@ func acquireStartLock(lockPath, socketPath string) bool {
 			// Daemon lock not held - the start attempt failed or process was reused
 			debugLog("startlock PID %d alive but daemon lock not held, cleaning up", lockPID)
 			_ = os.Remove(lockPath)
-			return acquireStartLock(lockPath, socketPath)
+			return acquireStartLockWithRetries(lockPath, socketPath, retriesLeft-1)
 		}
 
 		// Daemon lock is held - daemon is legitimately starting, wait for socket
@@ -248,7 +261,7 @@ func acquireStartLock(lockPath, socketPath string) bool {
 		if waitForSocketReadiness(socketPath, 5*time.Second) {
 			return true
 		}
-		return handleStaleLock(lockPath, socketPath)
+		return handleStaleLockWithRetries(lockPath, socketPath, retriesLeft-1)
 	}
 
 	_, _ = fmt.Fprintf(lockFile, "%d\n", os.Getpid())
@@ -257,13 +270,22 @@ func acquireStartLock(lockPath, socketPath string) bool {
 }
 
 func handleStaleLock(lockPath, socketPath string) bool {
+	return handleStaleLockWithRetries(lockPath, socketPath, maxStartLockRetries)
+}
+
+func handleStaleLockWithRetries(lockPath, socketPath string, retriesLeft int) bool {
+	if retriesLeft <= 0 {
+		debugLog("exhausted retries handling stale lock")
+		return false
+	}
+
 	lockPID, err := readPIDFromFile(lockPath)
 
 	// Check if PID is dead
 	if err != nil || !isPIDAlive(lockPID) {
 		debugLog("lock is stale (PID %d dead or unreadable), removing and retrying", lockPID)
 		_ = os.Remove(lockPath)
-		return tryAutoStartDaemon(socketPath)
+		return acquireStartLockWithRetries(lockPath, socketPath, retriesLeft-1)
 	}
 
 	// PID is alive - but check daemon lock as authoritative source (immune to PID reuse)
@@ -271,7 +293,7 @@ func handleStaleLock(lockPath, socketPath string) bool {
 	if running, _ := lockfile.TryDaemonLock(beadsDir); !running {
 		debugLog("lock PID %d alive but daemon lock not held, removing and retrying", lockPID)
 		_ = os.Remove(lockPath)
-		return tryAutoStartDaemon(socketPath)
+		return acquireStartLockWithRetries(lockPath, socketPath, retriesLeft-1)
 	}
 
 	// Daemon lock is held - daemon is genuinely running but socket isn't ready
